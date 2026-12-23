@@ -1,0 +1,36 @@
+{
+ "version": 1,
+ "model": "pinhole",
+ "w": 256,
+ "h": 192,
+ "fx": 264.145,
+ "fy": 251.8352,
+ "cx": 127.5,
+ "cy": 95.5,
+ "k": [
+  0.0,
+  0.0,
+  0.0,
+  0.0
+ ],
+ "head_from_cam": [
+  0.9997215,
+  0.0065228,
+  -0.0226786,
+  -0.0045745,
+  2.91e-05,
+  -0.9613783,
+  -0.2752304,
+  0.0556114,
+  -0.023598,
+  0.2751531,
+  -0.9611108,
+  0.0
+ ],
+ "rms_deg": 0.2768,
+ "fitted_at": "2026-12-17T07:16:43Z",
+ "from": [
+  "fitted from in-headset captures of warm objects against the passthrough (thermal + colour cameras), 2026-12-17"
+ ],
+ "notes": "default camera for heatlayer: fitted for an InfiRay P2 Pro mounted at the front centre of the visor, angled about 16 deg down; pinhole, field of view 51.7 x 41.7 deg. A different mount needs your own ~/.config/heatlayer/camera.json (docs/camera-json.md)"
+}

@@ -1,0 +1,19 @@
+# What this project is, for the frame-commons catalog and any installer that reads it.
+# Spec: https://github.com/frame-commons/catalog/blob/main/spec/steam-frame-yml.md
+manifest: 0
+provides: [overlay, hardware]
+runs_on: headset
+install: "git clone https://github.com/arealjim/heatlayer && cd heatlayer && ./install.sh"
+# install.sh enables and starts a user systemd unit (heatlayer-dash.service, the dashboard page) at login; it needs
+# no root and writes only under the home folder.
+touches: [autostart]
+tested:
+  - steamos: "0.5.11"
+    steamvr: "2.19.5"
+    date: "2026-12-17"
+    result: works
+    note: >-
+      One headset, one P2 Pro, one printed mount. The test suite (synthetic data, no camera) passed on
+      the headset and on a desktop computer. The overlay ran worn on the headset with the camera through 2026-12-16/17 for the
+      calibration captures the shipped camera model was fitted from. The final shipped camera file has not been
+      judged worn yet, and a fresh install from the public repository on a reset headset has not been run.

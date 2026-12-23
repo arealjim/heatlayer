@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""heatlayer: an InfiRay P2 Pro thermal camera on the Steam Frame, shown over passthrough.
+
+  heatlayer show [--pal iron|rainbow|grey] [--flip h|v|hv] [--fps 15] [--alpha 0.55]
+                                     turn the thermal view on (settings below are remembered)
+  heatlayer stop | toggle            turn it off | on if off, off if on
+  heatlayer status                   running?, frame rates, CPU, the last reading, battery (JSON)
+  heatlayer marks on|off|toggle      the crosshairs: white on the hottest pixel, cyan on the coldest, a green
+                                     tick at the centre
+  heatlayer readout on|off|toggle
+                                     the strip of numbers under the picture: min, max, centre (deg C)
+  heatlayer stereo on|off|toggle (default on) each eye its own picture, re-sampled through SteamVR's depth mesh,
+                                     so warm things line up at every distance (off: one flat picture; restarts the
+                                     overlay)
+  heatlayer model camera|panel|toggle
+                                     camera (default): the thermal camera as a real camera (its lens and its place on
+                                     the visor, from ~/.config/heatlayer/camera.json, or the shipped default for a
+                                     front-centre mount when you have none; docs/camera-json.md): each eye re-sampled
+                                     through SteamVR's depth mesh (implies stereo; restarts the overlay);
+                                     panel: a flat panel placed by align's yaw/pitch/fov...
+  heatlayer anchor world|head|toggle
+                                     world (default): each picture is placed where your head was when the camera
+                                     took it, so it stays on the room as you turn instead of being dragged along;
+                                     head: locked to the head, as before (applies live)
+  heatlayer lag [MS]                 how long before its USB arrival the camera took a picture (default 40 ms;
+                                     anchor world places it at that moment); none: show it
+  heatlayer tint on|off|toggle       with stereo: the left eye's picture red, the right eye's blue
+  heatlayer hands on|off|toggle      (default on) camera model: hands get their own depth, so a hand held up lines
+                                     up instead of taking the wall's depth behind it; needs a hand tracker publishing
+                                     Frametop's hands file (FHHANDS1, $XDG_RUNTIME_DIR/frametop-hands/hands; none:
+                                     as before). Applies live
+  heatlayer warm-gate on|off|toggle  (default off) with hands: a texel takes a hand's depth only where the picture is
+                                     warm there
+  heatlayer swap-eyes on|off|toggle
+                                     with stereo: each eye's picture in the other half (if the tint shows them swapped)
+  heatlayer depth near|room|cycle|external|<metres>
+                                     the distance at which the picture lines up with the world (see README)
+  heatlayer align [--fov D] [--sy R] [--dist M] [--dx M] [--dy M] [--yaw D] [--pitch D] [--roll D] [--reset]
+                                     line the picture up with what you see; applies live, and is remembered
+  heatlayer nudge [left|right|up|down|cw|ccw [DEG] | reset]
+                                     your mount differs from the shipped one: turn the camera model by DEG (default
+                                     0.25) in the head's frame; writes your own ~/.config/heatlayer/camera.json
+                                     (starting from the shipped default) and applies live. reset: back to where
+                                     the nudges started; no word: show the nudges so far
+  heatlayer dash                     the "Thermal" page in the SteamVR dashboard (run by the user service)
+  heatlayer developer on|off|toggle  developer mode: the page's extra buttons (Depth, Stereo, Anchor, Model, Fit,
+                                     Capture) and a hint line under them; off (default): Thermal, Crosshairs, Readouts
+                                     and Nudge only. Every verb works from the shell either way
+  heatlayer capture | hint [TEXT]    developer mode: ask a calibration collector for a capture | set the hint line
+                                     (the collector is not part of this release)
+  heatlayer probe                    what the camera offers
+  heatlayer note [TEXT...]           a status line in the strip under the picture for 8 s (none: clear it)
+  heatlayer tap [--fps 4] [-n 0]     raw frames on stdout (.p2rec, headset-monotonic times) for lining the picture
+                                     up with the room; from the running view when one is on (no second reader)
+  heatlayer grab [-n 25] [--raw]     N frames: one JSON line of temperatures each, or --raw = a .p2rec stream
+  heatlayer record --secs 10 --out FILE.p2rec
+  heatlayer render FILE.p2rec --png OUT.png [--at N]
+                                     one recorded frame as the panel draws it
+
+Settings live in ~/.config/heatlayer/ (view.json, and camera.json once you nudge or write your own); a first run
+copies view.json and camera.json from an older ~/.config/frame-thermal/ and leaves that folder as it was. The live
+picture is kept in RAM only ($XDG_RUNTIME_DIR/heatlayer/) and removed when the view stops. Nothing is recorded
+unless you ask (grab, record, render, tap) and nothing is sent over the network. The no-record switch
+(HEATLAYER_NO_RECORD=1, or a file named no-record in the settings folder) makes grab, record and tap refuse.
+"""
+import argparse
+import contextlib
+import fcntl
+import io
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import struct
+import threading
+import time
+
+sys.dont_write_bytecode = True                  # no __pycache__ beside the installed libraries
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import p2thermal as p2  # noqa: E402
+import thermaldash  # noqa: E402
+import thermalnative  # noqa: E402
+
+
+# Further switches that also stop recording: (environment variable, file whose first word "off" means stop).
+ALSO_NO_RECORD = []
+
+
+def no_record_on():
+    """-> why recording is refused now, or None. The no-record switch: HEATLAYER_NO_RECORD set to anything but
+    empty/0/off/no, or a file named no-record in the settings folder (CONFIG, which honours XDG_CONFIG_HOME)."""
+    if os.environ.get("HEATLAYER_NO_RECORD", "").strip().lower() not in ("", "0", "off", "no", "false"):
+        return "HEATLAYER_NO_RECORD is set"
+    if os.path.exists(os.path.join(CONFIG, "no-record")):
+        return f"{os.path.join(CONFIG, 'no-record')} exists"
+    for env, path in ALSO_NO_RECORD:
+        m = os.environ.get(env, "").strip().lower()
+        if not m:
+            try:
+                with open(os.path.expanduser(path)) as f:
+                    m = (f.read(64).split() or [""])[0].lower()
+            except OSError:
+                m = ""
+        if m == "off":
+            return f"{env} is off"
+    return None
+
+
+def no_record_refuse(tool, what):
+    """With the no-record switch on nothing is recorded: the command exits 77 with one line saying why."""
+    why = no_record_on()
+    if why:
+        print(f"{tool}: not recording {what}: the no-record switch is on ({why})", file=sys.stderr)
+        sys.exit(77)
+
+VID, PID = 0x0BDA, 0x5830                       # InfiRay P2 Pro ("USB Camera")
+OVERLAY = os.environ.get("HEATLAYER_OVERLAY") or os.path.join(HERE, "..", "heatlayer-overlay")  # env: tests
+CONFIG = os.path.expanduser(os.path.join(os.environ.get("XDG_CONFIG_HOME", "~/.config"), "heatlayer"))
+LEGACY_CONFIG = os.path.join(os.path.dirname(CONFIG), "frame-thermal")   # the tool's name before heatlayer
+SETTINGS = os.path.join(CONFIG, "view.json")
+HOOK = os.path.join(CONFIG, "on-change")
+CAMERA_JSON = os.path.join(CONFIG, "camera.json")   # your own camera model (docs/camera-json.md): always wins
+# the shipped one, fitted for a P2 Pro at the front centre of the visor; used when CAMERA_JSON does not exist
+DEFAULT_CAMERA = os.environ.get("HEATLAYER_DEFAULT_CAMERA") or \
+    os.path.normpath(os.path.join(HERE, "..", "share", "camera-default.json"))   # env: tests
+BAT = "/sys/class/power_supply/max1720x_bat_7-36"
+
+# The picture is a head-locked quad at the camera's field of view, `dist` metres out along the camera's axis.
+# dx/dy: where the camera sits relative to the point between your eyes (m, + = right / up);
+# yaw/pitch/roll: where it points (deg, + yaw = right, + pitch = down); alpha: how see-through the picture is;
+# sy: the picture's height relative to square pixels (< 1 = squashed; 12-16 hand fit at Fractal said ~0.72).
+VIEW = dict(fov=56.0, dist=2.0, dx=0.0, dy=0.0, yaw=0.0, pitch=0.0, roll=0.0, alpha=0.55, sy=1.0)
+DEPTHS = dict(near=0.6, room=3.0)
+CYCLE = ("near", "room")
+# A fit is a saved alignment (the VIEW keys below, by name) to switch between; view.json "fits" {name: {...}} and
+# "fit" (the one in use; null once `align` changes it by hand). A feed is a named outside depth source that writes
+# $XDG_RUNTIME_DIR/heatlayer/depth; view.json "feeds" [names] adds them to the depth cycle after near and room,
+# and the on-change hook (HEATLAYER_FEED) is what starts or stops the program behind each name.
+FIT_KEYS = ("fov", "dx", "dy", "yaw", "pitch", "roll", "sy")
+# idle_off_min: the view stops itself (and the camera with it) after this many minutes with SteamVR in standby
+# (the headset off a head) or not running; 0 = never. The camera clicks its shutter only while something reads it.
+# anchor: "world" places each picture at the head pose of its capture time (lag_ms before the frame reached us),
+# "head" keeps it head-locked as before. tint / swap_eyes: stereo only (which eye sees which half).
+# A fresh install: the camera model, world anchor, stereo (a saved view.json keeps its own values). lab: developer
+# mode, the page's extra buttons and hint line.
+DEFAULTS = dict(pal="iron", flip="", fps=15.0, marks=True, readout=True, depth="room", idle_off_min=5.0, stereo=True,
+                anchor="world", lag_ms=40.0, tint=False, swap_eyes=False, model="camera", lab=False, hands=True,
+                warm_gate=False, **VIEW)
+LAG_MAX_MS = 300.0
+MESH_FAULT_RC = 75          # heatlayer-overlay's exit when its guard caught a fault inside SteamVR's RoomView interface
+
+
+# ------------------------------------------------------------------ small things
+def migrate():
+    """Once: with no ~/.config/heatlayer/view.json yet and an older ~/.config/frame-thermal, copy its view.json and
+    camera.json over (each only if missing; the folder itself may already exist, e.g. made by a hook). The old folder
+    is left as it was."""
+    if os.path.lexists(os.path.join(CONFIG, "view.json")) or not os.path.isdir(LEGACY_CONFIG):
+        return
+    os.makedirs(CONFIG, exist_ok=True)
+    for name in ("view.json", "camera.json"):
+        src = os.path.join(LEGACY_CONFIG, name)
+        if os.path.isfile(src) and not os.path.islink(src) and not os.path.lexists(os.path.join(CONFIG, name)):
+            try:
+                with open(src, "rb") as fh:
+                    put(os.path.join(CONFIG, name), fh.read())
+            except OSError:
+                pass
+
+
+def run_dir():
+    """$XDG_RUNTIME_DIR/heatlayer: RAM, private to this user. Refuses a directory someone else owns."""
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not os.path.isdir(run):
+        sys.exit(f"heatlayer: no runtime directory ({run}); run it as the logged-in user")
+    d = os.path.join(run, "heatlayer")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not os.path.isdir(d) or os.path.islink(d) or st.st_uid != os.getuid():
+        sys.exit(f"heatlayer: {d} is not a directory owned by you; refusing")
+    return d
+
+
+def put(p, data):
+    """Write a file whole, by rename, through a temp name no other writer shares."""
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, p)
+
+
+def battery():
+    try:
+        g = lambda k: open(os.path.join(BAT, k)).read().strip()   # noqa: E731
+        return dict(pct=int(g("capacity")), status=g("status"),
+                    watts=round(int(g("current_now")) * int(g("voltage_now")) / 1e12, 2))
+    except (OSError, ValueError):
+        return None
+
+
+def load_settings():
+    """The saved settings over the defaults. A file that is not valid JSON is kept as view.json.bad (so a later save
+    cannot silently replace an alignment the user made) and the defaults are used."""
+    st = dict(DEFAULTS)
+    try:
+        got = json.load(open(SETTINGS))
+    except OSError:
+        return st
+    except ValueError:
+        try:
+            if not os.path.exists(SETTINGS + ".bad"):
+                os.replace(SETTINGS, SETTINGS + ".bad")
+                print(f"heatlayer: {SETTINGS} was unreadable; kept as {SETTINGS}.bad", file=sys.stderr)
+        except OSError:
+            pass
+        return st
+    if isinstance(got, dict):
+        st.update(got)
+    return st
+
+
+def save_settings(st):
+    os.makedirs(CONFIG, exist_ok=True)
+    put(SETTINGS, json.dumps(st, indent=1).encode())
+
+
+class settings_changed:
+    """`with settings_changed() as st: st[...] = ...`: read, change and save under a lock, so two writers at once
+    (a click on the page and a command in a shell) cannot lose each other's change."""
+    def __enter__(self):
+        os.makedirs(CONFIG, exist_ok=True)
+        self.fd = os.open(SETTINGS + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.st = load_settings()
+        return self.st
+
+    def __exit__(self, kind, *_):
+        try:
+            if kind is None:
+                save_settings(self.st)
+        finally:
+            os.close(self.fd)
+        return False
+
+
+def onoff(v, cur):
+    return (not cur) if v == "toggle" else (v == "on")
+
+
+def hook(st, on):
+    """Run ~/.config/heatlayer/on-change, if there is one, so other things (a button label, a light) can follow
+    the state. Never waits for it and never fails because of it."""
+    if not os.access(HOOK, os.X_OK):
+        return
+    env = dict(os.environ, HEATLAYER_ON="1" if on else "0", HEATLAYER_DEPTH=str(st.get("depth")),
+               HEATLAYER_MARKS="1" if st.get("marks") else "0", HEATLAYER_READOUT="1" if st.get("readout") else "0",
+               HEATLAYER_FEED=str(st.get("feed") or "") if st.get("depth") == "external" else "",
+               HEATLAYER_STEREO="1" if st.get("stereo") else "0", HEATLAYER_FIT=str(st.get("fit") or ""),
+               HEATLAYER_ANCHOR=anchor_of(st), HEATLAYER_MODEL=model_of(st))
+    try:
+        subprocess.Popen([HOOK], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def camera(**kw):
+    import uvclite
+    return uvclite.UvcCam(VID, PID, fmt=1, frame=2, interval=400000, **kw)
+
+
+# ------------------------------------------------------------------ where the picture sits
+def depth_of(st, external=None):
+    mode = st.get("depth", "room")
+    if mode in DEPTHS:
+        return float(st.get(f"{mode}_m", DEPTHS[mode]))
+    if mode == "external":
+        return external or float(st.get("room_m", DEPTHS["room"]))
+    return float(st.get("dist", VIEW["dist"]))
+
+
+def external_depth():
+    """depth external: another program writes metres to $XDG_RUNTIME_DIR/heatlayer/depth at least once a second
+    (an eye tracker's vergence, a depth sensor). A stale or missing value falls back to the room distance."""
+    p = os.path.join(run_dir(), "depth")
+    try:
+        if time.time() - os.path.getmtime(p) <= 1.5:
+            v = float(open(p).read().split()[0])
+            return min(max(v, 0.2), 20.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def panel_pose(v, dist):
+    """heatlayer-overlay's pose line: x y z yaw pitch roll width, in the head's frame (x right, y up, -z ahead).
+    A quad `dist` m out along the camera's axis, as wide as the camera's field of view at that distance. Things at
+    that distance line up exactly; nearer or farther ones are off by the camera-to-eye offset over the distance.
+    The number strip hangs under the picture, so the quad is lowered by half of it to keep the picture centred."""
+    w = 2 * dist * math.tan(math.radians(v["fov"]) / 2)
+    sy = float(v.get("sy", 1.0) or 1.0)
+    drop = (p2.STRIP / 2) * w / p2.W * sy
+    yaw, pitch = math.radians(v["yaw"]), math.radians(v["pitch"])
+    fx, fy, fz = math.sin(yaw) * math.cos(pitch), -math.sin(pitch), -math.cos(yaw) * math.cos(pitch)
+    return (v["dx"] + dist * fx, v["dy"] + dist * fy - drop, dist * fz, -v["yaw"], -v["pitch"], v["roll"], w,
+            1.0 / sy)
+
+
+def pose_line(st, dist):
+    return (" ".join(f"{x:.4f}" for x in panel_pose(st, dist)) + "\n").encode()
+
+
+def view_line(st):
+    """heatlayer-overlay --stereo's sidecar F.rgba.view: the camera's calibration, so the overlay can re-sample the
+    picture for each eye through the depth mesh. "yaw pitch roll fov sy dx dy pic_w pic_h" (degrees, metres, pixels;
+    the picture is the top pic_h rows of the texture, the number strip below it)."""
+    vals = [float(st.get(k, VIEW[k]) or 0.0) for k in ("yaw", "pitch", "roll", "fov", "sy", "dx", "dy")]
+    vals[4] = vals[4] or 1.0
+    return (" ".join(f"{x:.4f}" for x in vals) + f" {p2.W} {p2.H}\n").encode()
+
+
+def anchor_of(st):
+    return "head" if st.get("anchor") == "head" else "world"
+
+
+def opts_line(st):
+    """heatlayer-overlay's sidecar F.rgba.opts: "anchor=world|head tint=0|1 swap=0|1 [hands=0] [warmgate=1]". An overlay
+    without it (or an older overlay) stays head-locked with no tint. hands (on unless said): tracked hands get their own
+    depth in the camera model; warmgate: only where the picture is warm. Each word only when off its default, so the
+    line an older view wrote means the same."""
+    extra = ("" if st.get("hands", True) else " hands=0") + (" warmgate=1" if st.get("warm_gate") else "")
+    return (f"anchor={anchor_of(st)} tint={int(bool(st.get('tint')))} swap={int(bool(st.get('swap_eyes')))}"
+            f"{extra}\n").encode()
+
+
+def lag_of(st):
+    try:
+        v = float(st.get("lag_ms", DEFAULTS["lag_ms"]))
+    except (TypeError, ValueError):
+        v = DEFAULTS["lag_ms"]
+    return min(max(v, 0.0), LAG_MAX_MS) if math.isfinite(v) else DEFAULTS["lag_ms"]
+
+
+def cap_trailer(t_mono):
+    """The 16 bytes after an FLRGBA01 picture's pixels: "FLTCAP01" + the capture time (CLOCK_MONOTONIC s, float64
+    little-endian). heatlayer-overlay places the picture by it (anchor world); readers that stop after the pixels never
+    see it."""
+    return b"FLTCAP01" + struct.pack("<d", t_mono)
+
+
+def model_of(st):
+    return "camera" if st.get("model") == "camera" else "panel"
+
+
+CAMERA_KEYS = ("w", "h", "fx", "fy", "cx", "cy", "head_from_cam")
+_camera_cache = {}
+
+
+def camera_path():
+    """(path, source): your camera.json when it exists (even a broken one: yours always wins, and status says why it
+    is unusable), else the shipped default; source "user" | "default" | None (neither there)."""
+    if os.path.lexists(CAMERA_JSON):
+        return CAMERA_JSON, "user"
+    if os.path.exists(DEFAULT_CAMERA):
+        return DEFAULT_CAMERA, "default"
+    return CAMERA_JSON, None
+
+
+def camera_info():
+    """The camera file in use, checked: (ok, why, dict). ok only when it has what heatlayer-overlay needs
+    (docs/camera-json.md); re-read only when the file changes."""
+    path, _ = camera_path()
+    try:
+        key = (path, os.stat(path).st_mtime_ns)
+    except OSError:
+        return False, f"no {CAMERA_JSON} and no shipped default (reinstall, or see docs/camera-json.md)", {}
+    if key in _camera_cache:
+        return _camera_cache[key]
+    try:
+        with open(path) as fh:
+            d = json.load(fh)
+        if not isinstance(d, dict):
+            raise ValueError("not a JSON object")
+        missing = [k for k in CAMERA_KEYS if k not in d]
+        if missing:
+            raise ValueError("missing " + ", ".join(missing))
+        if not (isinstance(d["head_from_cam"], list) and len(d["head_from_cam"]) == 12):
+            raise ValueError("head_from_cam is not 12 numbers")
+        if d.get("model", "kb4") not in ("kb4", "pinhole"):
+            raise ValueError(f"unknown model {d.get('model')!r}")
+        got = (True, "", d)
+    except (OSError, ValueError) as ex:
+        got = (False, f"{path} unusable: {ex}", {})
+    _camera_cache.clear()
+    _camera_cache[key] = got
+    return got
+
+
+def model_in_use(st):
+    """(model, why): the camera model only when it is asked for AND camera.json is usable; else panel, and why."""
+    if model_of(st) != "camera":
+        return "panel", ""
+    ok, why, _ = camera_info()
+    return ("camera", "") if ok else ("panel", why)
+
+
+def overlay_mode(st):
+    """The overlay's switches: --stereo when the stereo setting is on, --stereo --camera FILE with the camera model
+    (and a usable camera.json); nothing = exactly the mono panel. A change restarts the overlay."""
+    if model_in_use(st)[0] == "camera":
+        return ["--stereo", "--camera", camera_path()[0]]
+    return ["--stereo"] if st.get("stereo") else []
+
+
+def overlay_argv(st, tex, mode=None):
+    """The overlay's command line; --stereo only when the stereo setting is on (off = exactly the mono panel)."""
+    argv = ["nice", "-n", "5", OVERLAY, "panel", "--image", tex, "--alpha", f"{float(st.get('alpha', 0.55)):.2f}"]
+    return argv + (overlay_mode(st) if mode is None else mode)
+
+
+# ------------------------------------------------------------------ the view
+LIVE_FILES = ("panel.rgba", "panel.rgba.pose", "panel.rgba.view", "panel.rgba.opts", "status.json", "show.pid", "tap.p2", "tap.want", "note")
+
+
+def show_pid():
+    """The running view's pid, or None. "Running" means it holds view.lock (a lock dies with its process, so a killed
+    view never looks alive and a reused pid is never mistaken for it). With no view, any files a killed one left
+    behind are removed here: the heat picture does not outlive the view."""
+    d = run_dir()
+    fd = os.open(os.path.join(d, "view.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                return int(open(os.path.join(d, "show.pid")).read())
+            except (OSError, ValueError):
+                return -1                               # starting: locked, pid not written yet
+        for name in LIVE_FILES:
+            try:
+                os.remove(os.path.join(d, name))
+            except OSError:
+                pass
+        for name in os.listdir(d):                      # half-written files a killed writer left (put's temp names)
+            p = os.path.join(d, name)
+            try:
+                if name.endswith(".tmp") and time.time() - os.lstat(p).st_mtime > 60:
+                    os.remove(p)
+            except OSError:
+                pass
+        return None
+    finally:
+        os.close(fd)
+
+
+def frames_from(src):
+    if src:
+        with open(src, "rb") as fh:
+            while True:                                 # a recording loops at its own pace
+                prev = None
+                for t, data in p2.read_rec(fh):
+                    if prev is not None:
+                        time.sleep(max(0.0, min(0.2, t - prev)))
+                    prev = t
+                    yield t, data
+                fh.seek(0)
+    else:
+        with camera() as c:
+            yield from c.frames()
+
+
+def cmd_show_run(a):
+    """The view's loop, in the foreground (`show` starts it in the background)."""
+    os.umask(0o077)
+    d = run_dir()
+    tex, pidf, stf = os.path.join(d, "panel.rgba"), os.path.join(d, "show.pid"), os.path.join(d, "status.json")
+    lock = os.open(os.path.join(d, "view.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one view at a time; held until this process ends
+    except BlockingIOError:
+        print("heatlayer: a view is already running", file=sys.stderr)
+        return 3
+    put(pidf, str(os.getpid()).encode())
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    live = dict(st=load_settings(), dist=None, view=None, mesh=None, no_mesh=None, hands=None)
+    open(os.path.join(d, "overlay.log"), "wb").close()  # a fresh log each view (RAM; it goes when you log out)
+    put(tex + ".pose", pose_line(live["st"], depth_of(live["st"])))
+    live["opts"] = opts_line(live["st"])
+    put(tex + ".opts", live["opts"])
+    if live["st"].get("stereo") or model_of(live["st"]) == "camera":
+        live["view"] = view_line(live["st"])
+        put(tex + ".view", live["view"])
+
+    def follow():
+        """Re-reads the settings ten times a second, so marks / readout / depth / align apply live, and eases the
+        picture's distance (in log space, ~0.3 s) so a depth change glides instead of jumping."""
+        shown, last = None, None
+        while not stop.is_set():
+            st = load_settings()
+            want = depth_of(st, external_depth() if st.get("depth") == "external" else None)
+            shown = want if shown is None else math.exp(math.log(shown) + 0.35 * (math.log(want) - math.log(shown)))
+            line = pose_line(st, shown)
+            if line != last:
+                put(tex + ".pose", line)
+                last = line
+            vline = view_line(st) if st.get("stereo") or model_of(st) == "camera" else None
+            if vline != live.get("view"):              # written only while stereo (or the camera model) is on
+                if vline:
+                    put(tex + ".view", vline)
+                live["view"] = vline
+            oline = opts_line(st)
+            if oline != live["opts"]:                  # anchor / tint / swap-eyes apply live
+                put(tex + ".opts", oline)
+                live["opts"] = oline
+            live["st"], live["dist"] = st, shown
+            stop.wait(0.1)
+    threading.Thread(target=follow, daemon=True).start()
+
+    ov, ov_t, n, shown_n, t0, tlast, last = None, 0.0, 0, 0, time.monotonic(), 0.0, None
+    ov_mode = []                                        # what the running overlay was started with
+    said_model = None                                   # the last "camera model asked for, but..." said
+    idle = dict(since=None)                             # when SteamVR went to standby / away; None = in use
+
+    def overlay_lines(proc, log):
+        """heatlayer-overlay's stdout: `standby 1` / `novr` start the idle clock, `standby 0` / `ready` stop it."""
+        for line in proc.stdout:
+            log.write(line)
+            log.flush()
+            text = line.decode(errors="replace").strip()
+            word = text.split()[:2]
+            if word[:1] == ["mesh"] and live["no_mesh"]:
+                pass                                    # off by the view's choice: status keeps the reason why
+            elif word[:1] == ["mesh"]:                  # "mesh on N" | "mesh off <why>": the depth mesh's state
+                rest = text.split(None, 2)
+                live["mesh"] = (f"on: {rest[2]} vertices" if word == ["mesh", "on"] and len(rest) > 2 else
+                                "mono: " + (rest[2] if len(rest) > 2 else "no reason given"))
+            elif word[:1] == ["hands"]:                 # "hands on FILE" | "hands off <why>": the hand depth's state
+                rest = text.split(None, 2)
+                live["hands"] = ("on" if word == ["hands", "on"] else
+                                 "off: " + (rest[2] if len(rest) > 2 else "no reason given"))
+            elif word in (["standby", "1"], ["novr"]):
+                idle["since"] = idle["since"] or time.monotonic()
+            elif word[:1] == ["ready"] or word == ["standby", "0"]:
+                idle["since"] = None
+    deaths = []                                         # when the overlay died, while it read the depth mesh
+    cpu0 = os.times()
+    try:
+        for t, data in frames_from(a.from_file):
+            if stop.is_set():
+                break
+            n += 1
+            now = time.monotonic()
+            st = live["st"]
+            off_after = 60 * float(st.get("idle_off_min") or 0)
+            if off_after > 0 and idle["since"] is not None and now - idle["since"] >= off_after:
+                print(f"heatlayer: SteamVR in standby or away for {off_after / 60:g} min; turning the view off",
+                      file=sys.stderr, flush=True)
+                break
+            if now - tlast < 1.0 / max(1.0, float(st.get("fps", 15))) - 0.004:
+                continue
+            tlast = now
+            t_mono = mono_of(t)                         # when the frame reached us, on the overlay's clock
+            if tap_wanted(d):
+                put(os.path.join(d, "tap.p2"), struct.pack("<d", t_mono) + bytes(data))
+            f = p2.Frame(data, t)
+            w, h, rgba = p2.texture(f, pal=st.get("pal", "iron"), flip=st.get("flip", ""),
+                                    markers=st.get("marks", True), readout=st.get("readout", True),
+                                    note=read_note(d))
+            put(tex, p2.flrgba(w, h, rgba) + cap_trailer(t_mono - lag_of(st) / 1000.0))
+            shown_n += 1
+            last = f.stats()
+            if ov is not None and ov.poll() is not None and now - ov_t > 5:
+                rc = ov.returncode
+                if "--stereo" in ov_mode and "--no-mesh" not in ov_mode and rc != 0:
+                    # it died reading the depth mesh (SteamVR changed under it): exit 75 = its own guard caught a
+                    # fault there; twice in 2 min any other way. From then on, the picture without the mesh.
+                    deaths = [t for t in deaths if now - t < 120] + [now]
+                    if rc == MESH_FAULT_RC or len(deaths) >= 2:
+                        live["no_mesh"] = live["mesh"] if rc == MESH_FAULT_RC and live["mesh"] else \
+                            f"mono: the overlay stopped {len(deaths)}x reading the depth mesh (exit {rc})"
+                        live["mesh"] = live["no_mesh"] + "; until the view is turned on again"
+                        print(f"heatlayer: {live['mesh']}", file=sys.stderr, flush=True)
+                ov = None                               # the overlay died (SteamVR crash): start it again
+            mode = overlay_mode(st)
+            if live["no_mesh"] and "--stereo" in mode:
+                mode = mode + ["--no-mesh"]
+            why = model_in_use(st)[1]
+            if why != said_model:                       # the camera model asked for but not usable: say why, once
+                if why:
+                    print(f"heatlayer: model camera: {why}; staying on the panel model", file=sys.stderr, flush=True)
+                said_model = why
+            if ov is not None and mode != ov_mode:
+                ov.terminate()                          # `stereo` / `model`: start it again with the new switches
+                try:
+                    ov.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    ov.kill()
+                    ov.wait()
+                ov = None
+            if ov is None and not a.no_overlay:
+                ov_t = now
+                ov_mode = mode
+                log = open(os.path.join(d, "overlay.log"), "ab", buffering=0)
+                ov = subprocess.Popen(overlay_argv(st, tex, mode),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+                threading.Thread(target=overlay_lines, args=(ov, log), daemon=True).start()
+            if now - t0 >= 2.0:
+                c = os.times()
+                cpu = (c.user + c.system - cpu0.user - cpu0.system) / (now - t0)
+                put(stf, json.dumps(dict(t=time.time(), grabbed_fps=round(n / (now - t0), 1),
+                                         shown_fps=round(shown_n / (now - t0), 1), cpu_pct=round(100 * cpu, 1),
+                                         read=last, battery=battery(), overlay=bool(ov and ov.poll() is None),
+                                         src=a.from_file or "camera", native=thermalnative.why,
+                                         depth=dict(mode=st.get("depth"), metres=live["dist"] and round(live["dist"], 2)),
+                                         marks=st.get("marks"), readout=st.get("readout"),
+                                         anchor=anchor_of(st), lag_ms=lag_of(st),
+                                         model=model_in_use(st)[0], mesh=live["mesh"], hands=live["hands"])).encode())
+                n, shown_n, t0, cpu0 = 0, 0, now, c
+    finally:
+        stop.set()
+        if ov:
+            ov.terminate()
+            try:
+                ov.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ov.kill()
+        for p in (tex, tex + ".pose", tex + ".view", tex + ".opts", stf, os.path.join(d, "tap.p2")):   # the heat picture does not outlive the view
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        try:
+            if open(pidf).read().strip() == str(os.getpid()):
+                os.remove(pidf)
+        except OSError:
+            pass
+        hook(load_settings(), False)                    # also when the camera was unplugged
+    return 0
+
+
+def cmd_show(a):
+    with settings_changed() as st:
+        for k in ("pal", "flip", "fps", "alpha"):
+            if getattr(a, k, None) is not None:
+                st[k] = getattr(a, k)
+    if show_pid():
+        print("heatlayer: already on (palette, flip and fps apply now; alpha at the next start)")
+        return 0
+    if not os.access(OVERLAY, os.X_OK) and not getattr(a, "no_overlay", False):
+        print(f"heatlayer: no {OVERLAY}; run ./install.sh", file=sys.stderr)
+        return 1
+    argv = [sys.executable, os.path.realpath(__file__), "_show"] + (["--from", a.from_file] if a.from_file else []) \
+        + (["--no-overlay"] if getattr(a, "no_overlay", False) else [])
+    d = run_dir()
+    try:
+        os.remove(os.path.join(d, "panel.rgba"))
+    except OSError:
+        pass
+    log = open(os.path.join(d, "show.log"), "wb")      # a fresh log each start (RAM)
+    if shutil.which("systemd-run") and os.environ.get("INVOCATION_ID"):
+        # started by a service (the dashboard page): give the view its own scope, so restarting the page's service
+        # neither kills the view nor leaves it in the page's cgroup
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                f"--unit=heatlayer-view-{os.getpid()}"] + argv
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    for _ in range(50):
+        time.sleep(0.2)
+        if os.path.exists(os.path.join(d, "panel.rgba")):
+            print("heatlayer: on")
+            hook(load_settings(), True)
+            return 0
+    print("heatlayer: no picture from the camera in 10 s; is it plugged in? see", os.path.join(d, "show.log"))
+    return 1
+
+
+def cmd_stop(a):
+    pid = show_pid()
+    if not pid:
+        print("heatlayer: off")
+        return 0
+    try:
+        if pid > 0:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    for _ in range(40):
+        time.sleep(0.2)
+        if not show_pid():
+            print("heatlayer: off")                 # the view runs the hook itself as it ends
+            return 0
+    print("heatlayer: still running after 8 s, pid", pid)
+    return 1
+
+
+def cmd_toggle(a):
+    return cmd_stop(a) if show_pid() else cmd_show(argparse.Namespace(from_file=None, no_overlay=False))
+
+
+def cmd_status(a):
+    pid = show_pid()
+    st = {}
+    try:
+        st = json.load(open(os.path.join(run_dir(), "status.json")))
+    except (OSError, ValueError):
+        pass
+    s = load_settings()
+    print(json.dumps(dict(on=bool(pid), pid=pid, age_s=round(time.time() - st["t"], 1) if st and pid else None,
+                          last=st if pid else None, marks=s["marks"], readout=s["readout"], depth=s["depth"],
+                          feed=(s.get("feed") or None) if s["depth"] == "external" else None,
+                          stereo=bool(s.get("stereo")), fit=s.get("fit"), anchor=anchor_of(s), lag_ms=lag_of(s),
+                          tint=bool(s.get("tint")), swap_eyes=bool(s.get("swap_eyes")),
+                          model=model_of(s), model_in_use=model_in_use(s)[0], camera=camera_status(),
+                          mesh=st.get("mesh") if pid else None,
+                          hands=dict(on=bool(s.get("hands", True)), warm_gate=bool(s.get("warm_gate")),
+                                     state=st.get("hands") if pid else None),
+                          battery=battery())))
+    return 0
+
+
+def camera_status():
+    """status's camera: the fit's quality and age when camera.json is usable, else why not."""
+    ok, why, d = camera_info()
+    path, source = camera_path()
+    if not ok:
+        return dict(ok=False, why=why, source=source)
+    return dict(ok=True, source=source, path=path, model=d.get("model", "kb4"), rms_deg=d.get("rms_deg"),
+                fitted_at=d.get("fitted_at"))
+
+
+# ------------------------------------------------------------------ nudge: correct the camera model by hand
+# A user whose camera sits a little differently from the shipped mount turns the model a fraction of a degree at a
+# time. Each nudge rotates head_from_cam's rotation in the HEAD frame (the camera stays where it is) and writes the
+# user's own camera.json; its "nudge" field keeps the turns so far and the file they started from, so reset can go
+# back. left/right turn about the head's up axis, up/down about its right axis, cw/ccw about its forward axis, so the
+# picture moves the way the word says.
+NUDGE_STEP = 0.25
+NUDGE_MAX = 10.0                                         # one call, degrees
+NUDGES = {"left": ("yaw", 1), "right": ("yaw", -1), "up": ("pitch", 1), "down": ("pitch", -1),
+          "ccw": ("roll", 1), "cw": ("roll", -1)}
+
+
+def rot_head(axis, deg):
+    """3x3 rotation about the head frame's y (yaw), x (pitch) or z (roll) axis, right-handed (x right, y up, z back):
+    + yaw turns -z (ahead) toward -x (left), + pitch turns it up, + roll is counter-clockwise as you see it."""
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    if axis == "yaw":
+        return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+    if axis == "pitch":
+        return [[1, 0, 0], [0, c, -s], [0, s, c]]
+    return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+
+
+def nudged(hfc, axis, deg):
+    """head_from_cam (12, row-major [R | t]) with R turned in the head frame: R' = Rn R, t kept."""
+    rn = rot_head(axis, deg)
+    r = [hfc[0:3], hfc[4:7], hfc[8:11]]
+    out = []
+    for i in range(3):
+        out += [round(sum(rn[i][k] * r[k][j] for k in range(3)), 7) for j in range(3)] + [hfc[4 * i + 3]]
+    return out
+
+
+def nudge_view(d):
+    n = (d or {}).get("nudge") or {}
+    return {k: round(float(n.get(k, 0.0)), 4) for k in ("yaw", "pitch", "roll")}
+
+
+def cmd_nudge(a):
+    """nudge [WORD [DEG]]: WORD = left|right|up|down|cw|ccw|reset; none = show."""
+    w = list(a.words)
+    ok, why, d = camera_info()
+    path, source = camera_path()
+    if not w:
+        print(json.dumps(dict(nudge=nudge_view(d) if ok else None, camera=source, path=path if ok else None,
+                              **({} if ok else dict(why=why)))))
+        return 0
+    word = w[0]
+    if word == "reset":
+        if source != "user" or not ok or not d.get("nudge"):
+            print("heatlayer nudge: nothing to reset")
+            return 0
+        base = d["nudge"].get("base")
+        if d["nudge"].get("from") == "default":
+            os.remove(CAMERA_JSON)                       # started from the shipped model: use it again, as shipped
+        elif isinstance(base, list) and len(base) == 12:
+            d = dict(d, head_from_cam=base)
+            d.pop("nudge", None)
+            put(CAMERA_JSON, (json.dumps(d, indent=1) + "\n").encode())
+        print("heatlayer nudge: reset", "(applies now)" if show_pid() else "")
+        return 0
+    if word not in NUDGES or len(w) > 2:
+        print("heatlayer nudge: left | right | up | down | cw | ccw [DEG] | reset", file=sys.stderr)
+        return 2
+    try:
+        deg = float(w[1]) if len(w) == 2 else NUDGE_STEP
+        if not (math.isfinite(deg) and 0 < deg <= NUDGE_MAX):
+            raise ValueError
+    except ValueError:
+        print(f"heatlayer nudge: DEG is a number of degrees, above 0 and at most {NUDGE_MAX:g}", file=sys.stderr)
+        return 2
+    if not ok:
+        print(f"heatlayer nudge: {why}", file=sys.stderr)
+        return 1
+    axis, sign = NUDGES[word]
+    d = dict(d)
+    n = dict(d.get("nudge") or {})
+    if not n:                                            # the first nudge: remember where it started
+        n = dict(base=list(d["head_from_cam"]), **({"from": "default"} if source == "default" else {}))
+    n[axis] = round(float(n.get(axis, 0.0)) + sign * deg, 4)
+    d["head_from_cam"] = nudged([float(x) for x in d["head_from_cam"]], axis, sign * deg)
+    d["nudge"] = n
+    os.makedirs(CONFIG, exist_ok=True)
+    put(CAMERA_JSON, (json.dumps(d, indent=1) + "\n").encode())
+    st = load_settings()
+    print("heatlayer nudge:", json.dumps(nudge_view(d)), "(applies now)" if show_pid() else "(saved for next time)")
+    if model_of(st) != "camera":
+        print("heatlayer nudge: the view is on the panel model; nudges apply to the camera model "
+              "(heatlayer model camera)", file=sys.stderr)
+    return 0
+
+
+def cmd_model(a):
+    with settings_changed() as st:
+        cur = model_of(st)
+        st["model"] = ({"panel": "camera", "camera": "panel"}[cur] if a.mode == "toggle" else a.mode)
+    hook(st, bool(show_pid()))
+    why = model_in_use(st)[1]
+    print("heatlayer model:", st["model"], "(applies now)" if show_pid() else "(saved for next time)")
+    if why:
+        print(f"heatlayer model: {why}; the view stays on the panel model until it is there", file=sys.stderr)
+    return 0
+
+
+SWITCH_KEYS = {"swap-eyes": "swap_eyes", "developer": "lab", "warm-gate": "warm_gate"}   # verb -> setting, where they differ (lab = developer mode)
+
+
+def cmd_switch(a):
+    key = SWITCH_KEYS.get(a.cmd, a.cmd)
+    with settings_changed() as st:
+        st[key] = onoff(a.state, st.get(key, DEFAULTS.get(key, True)))
+    hook(st, bool(show_pid()))
+    print(f"heatlayer {a.cmd}:", "on" if st[key] else "off")
+    return 0
+
+
+def cmd_anchor(a):
+    with settings_changed() as st:
+        cur = anchor_of(st)
+        st["anchor"] = ({"world": "head", "head": "world"}[cur] if a.mode == "toggle" else a.mode)
+    hook(st, bool(show_pid()))
+    print("heatlayer anchor:", st["anchor"], "(applies now)" if show_pid() else "(saved for next time)")
+    return 0
+
+
+def cmd_lag(a):
+    if a.ms is None:
+        print(f"heatlayer lag: {lag_of(load_settings()):g} ms")
+        return 0
+    try:
+        v = float(a.ms)
+        if not (math.isfinite(v) and 0 <= v <= LAG_MAX_MS):
+            raise ValueError
+    except ValueError:
+        print(f"heatlayer lag: milliseconds, 0-{LAG_MAX_MS:g}", file=sys.stderr)
+        return 2
+    with settings_changed() as st:
+        st["lag_ms"] = v
+    print(f"heatlayer lag: {v:g} ms", "(applies now)" if show_pid() else "(saved for next time)")
+    return 0
+
+
+def depth_name(st):
+    """near / room / a feed's name / external / fixed: what the Depth button and `depth cycle` see."""
+    d = st.get("depth")
+    return (st.get("feed") or "external") if d == "external" else d
+
+
+def cmd_depth(a):
+    m = a.mode
+    feeds = tuple(load_settings().get("feeds") or ())
+    if m not in CYCLE + feeds + ("cycle", "external"):
+        try:
+            if not 0.1 <= float(m) <= 50:
+                raise ValueError
+        except ValueError:
+            print("heatlayer depth: near | room | cycle | external | " + " | ".join(feeds + ("<metres, 0.1-50>",)),
+                  file=sys.stderr)
+            return 2
+    with settings_changed() as st:
+        if m == "cycle":
+            ring = CYCLE + tuple(st.get("feeds") or ())
+            cur = depth_name(st)
+            m = ring[(ring.index(cur) + 1) % len(ring)] if cur in ring else ring[0]
+        if m in DEPTHS:
+            st["depth"], st["feed"] = m, None
+        elif m == "external":
+            st["depth"] = "external"
+        elif m in (st.get("feeds") or ()):
+            st["depth"], st["feed"] = "external", m
+        else:
+            st["depth"], st["dist"], st["feed"] = "fixed", float(m), None
+    hook(st, bool(show_pid()))
+    print("heatlayer depth:", depth_name(st),
+          f"({depth_of(st):.2f} m)" if st["depth"] != "external" else "(fed from outside)")
+    return 0
+
+
+def cmd_fit(a):
+    """fit                list the saved fits (* = in use)
+       fit NAME | cycle   switch to a saved fit (applies live)
+       fit save NAME      save the alignment in use under NAME"""
+    w = a.words
+    if not w:
+        st = load_settings()
+        for n, v in (st.get("fits") or {}).items():
+            print(("* " if n == st.get("fit") else "  ") + n, json.dumps(v))
+        if not st.get("fits"):
+            print("heatlayer fit: none saved (heatlayer fit save NAME)")
+        return 0
+    if w[0] == "save":
+        if len(w) != 2 or not w[1].replace("-", "").isalnum():
+            print("heatlayer fit save NAME (letters, digits, -)", file=sys.stderr)
+            return 2
+        with settings_changed() as st:
+            st["fits"] = dict(st.get("fits") or {}, **{w[1]: {k: st[k] for k in FIT_KEYS}})
+            st["fit"] = w[1]
+        print("heatlayer fit: saved", w[1])
+        return 0
+    with settings_changed() as st:
+        fits = st.get("fits") or {}
+        if not fits:
+            print("heatlayer fit: none saved", file=sys.stderr)
+            return 1
+        names = list(fits)
+        n = w[0]
+        if n == "cycle":
+            n = names[(names.index(st.get("fit")) + 1) % len(names)] if st.get("fit") in names else names[0]
+        if n not in fits:
+            print("heatlayer fit: no fit", n, "(have:", ", ".join(names) + ")", file=sys.stderr)
+            return 2
+        st.update({k: float(v) for k, v in fits[n].items() if k in FIT_KEYS})
+        st["fit"] = n
+    hook(st, bool(show_pid()))
+    print("heatlayer fit:", n, "(applies now)" if show_pid() else "(saved for next time)")
+    return 0
+
+
+def cmd_align(a):
+    with settings_changed() as st:
+        if a.reset:
+            st.update(VIEW, depth=DEFAULTS["depth"])
+        for k in VIEW:
+            v = getattr(a, k, None)
+            if v is not None:
+                st[k] = v
+        if a.dist is not None:
+            st["depth"] = "fixed"
+        if any(getattr(a, k, None) is not None for k in FIT_KEYS) or a.reset:
+            st["fit"] = None                       # changed by hand: no longer the saved fit it was
+    hook(st, bool(show_pid()))
+    print("heatlayer align:", json.dumps({k: st[k] for k in VIEW}),
+          "(applies now)" if show_pid() else "(saved for next time)")
+    if a.alpha is not None and show_pid():
+        print("heatlayer align: alpha applies the next time the view is turned on")
+    return 0
+
+
+# ------------------------------------------------------------------ the dashboard page
+NUDGE_ROW = ("LEFT", "RIGHT", "UP", "DOWN", "CCW", "CW", "Reset", "Done")
+
+
+def nudge_note():
+    """The line under the nudge row: the turns so far, in the words of the buttons."""
+    ok, why, d = camera_info()
+    if not ok:
+        return "no camera model to nudge"
+    n = nudge_view(d)
+    words = [f"{(pos if n[k] > 0 else neg)} {abs(n[k]):.2f}" for k, pos, neg in
+             (("yaw", "left", "right"), ("pitch", "up", "down"), ("roll", "ccw", "cw")) if abs(n[k]) >= 0.005]
+    return ("nudged " + "  ".join(words) + " deg") if words else f"not nudged. {NUDGE_STEP:g} deg a press"
+
+
+def dash_buttons(nudge_open=False):
+    """Thermal, Crosshairs, Readouts, Nudge; in developer mode (view.json "lab": true, `heatlayer developer on`; `lab`
+    is the verb's older name) also the developer buttons."""
+    st, on = load_settings(), bool(show_pid())
+    nudged = bool(camera_info()[2].get("nudge"))
+    b = [("Thermal", "on" if on else "off", on),
+         ("Crosshairs", "on" if st.get("marks", True) else "off", st.get("marks", True)),
+         ("Readouts", "on" if st.get("readout", True) else "off", st.get("readout", True)),
+         ("Nudge", "open" if nudge_open else ("nudged" if nudged else "none"), nudge_open)]
+    if not st.get("lab"):
+        return b
+    dep = depth_name(st)
+    b += [("Depth", dep if dep in CYCLE + tuple(st.get("feeds") or ()) else
+           ("auto" if dep == "external" else f"{depth_of(st):.1f} m"), st.get("depth") == "external"),
+          ("Stereo", "on" if st.get("stereo") else "off", bool(st.get("stereo"))),
+          ("Anchor", anchor_of(st), anchor_of(st) == "world"),
+          ("Model", model_of(st), model_in_use(st)[0] == "camera")]
+    if st.get("fits"):
+        b.append(("Fit", st.get("fit") or "custom", False))
+    if st.get("capture"):
+        b.append(("Capture", capture_state(), os.path.exists(os.path.join(run_dir(), "capture.req"))))
+    return b
+
+
+# ------------------------------------------------------------------ calibration captures (the Capture button)
+# Developer mode only. A calibration collector (not part of this release; it runs on another computer) watches for
+# $XDG_RUNTIME_DIR/heatlayer/capture.req, records what it needs, and removes it; it keeps calibd.alive fresh while it
+# runs and says what it wants next with `heatlayer hint TEXT`, shown under the buttons. view.json "capture": true
+# shows the button.
+def capture_state():
+    d = run_dir()
+    try:
+        alive = time.time() - os.path.getmtime(os.path.join(d, "calibd.alive")) < 10
+    except OSError:
+        alive = False
+    if os.path.exists(os.path.join(d, "capture.req")):
+        return "busy" if alive else "no collector"
+    return "ready" if alive else "no collector"
+
+
+def cmd_capture(a):
+    d = run_dir()
+    put(os.path.join(d, "capture.req"), f"{time.time():.3f}\n".encode())
+    print("heatlayer capture: asked")
+    return 0
+
+
+def read_hint():
+    """The hint line under the buttons: developer mode only."""
+    if not load_settings().get("lab"):
+        return None
+    try:
+        with open(os.path.join(run_dir(), "hint")) as f:
+            return f.read().strip()[:90] or None
+    except OSError:
+        return None
+
+
+def cmd_hint(a):
+    p = os.path.join(run_dir(), "hint")
+    text = " ".join(a.text).strip()
+    if text:
+        put(p, (text + "\n").encode())
+    elif os.path.exists(p):
+        os.remove(p)
+    return 0
+
+
+def cmd_dash(a):
+    """The "Thermal" page in the SteamVR dashboard: a row of buttons (the developer ones only in developer mode; Fit only when fits
+    are saved), redrawn whenever the state changes (also when it is changed from the command line). The page is 0.3 m
+    a button, so when the number of buttons changes the overlay is started again at the new width. Runs until
+    stopped; heatlayer-overlay waits for SteamVR by itself."""
+    if not os.access(OVERLAY, os.X_OK):
+        print(f"heatlayer dash: no {OVERLAY}; run ./install.sh", file=sys.stderr)
+        return 1
+    d = run_dir()
+    img, thumb = os.path.join(d, "dash.rgba"), os.path.join(d, "dash-icon.rgba")
+    put(thumb, thermaldash.flrgba(*thermaldash.icon()))
+    state = {"buttons": None, "nudge": False}
+
+    def draw():
+        b, h = dash_buttons(state["nudge"]), read_hint()
+        row2 = [(n, "", False) for n in NUDGE_ROW] if state["nudge"] else None
+        note = nudge_note() if state["nudge"] else None
+        if (b, h, row2, note) != (state["buttons"], state.get("hint"), state.get("row2"), state.get("note")):
+            put(img, thermaldash.flrgba(*thermaldash.page(b, h, row2, note)))
+            state["buttons"], state["hint"], state["row2"], state["note"] = b, h, row2, note
+    draw()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    actions = {"Thermal": lambda: cmd_toggle(None),
+               "Crosshairs": lambda: cmd_switch(argparse.Namespace(cmd="marks", state="toggle")),
+               "Readouts": lambda: cmd_switch(argparse.Namespace(cmd="readout", state="toggle")),
+               "Nudge": lambda: state.update(nudge=not state["nudge"]),
+               "Reset": lambda: cmd_nudge(argparse.Namespace(words=["reset"])),
+               "Done": lambda: state.update(nudge=False),
+               **{w: (lambda w=w: cmd_nudge(argparse.Namespace(words=[w.lower()]))) for w in NUDGE_ROW[:6]},
+               "Depth": lambda: cmd_depth(argparse.Namespace(mode="cycle")),
+               "Stereo": lambda: cmd_switch(argparse.Namespace(cmd="stereo", state="toggle")),
+               "Anchor": lambda: cmd_anchor(argparse.Namespace(mode="toggle")),
+               "Model": lambda: cmd_model(argparse.Namespace(mode="toggle")),
+               "Fit": lambda: cmd_fit(argparse.Namespace(words=["cycle"])),
+               "Capture": lambda: cmd_capture(None)}
+    cur = {"ov": None, "n": 0}
+
+    def clicks(ov):
+        """One action at a time. Clicks that piled up while an action ran (turning the view on takes a moment) are
+        dropped, so a double tap does not turn it on and straight off again."""
+        quiet_until = 0.0
+        for line in ov.stdout:
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == "click" and time.monotonic() >= quiet_until:
+                row2 = state.get("row2") or ()
+                got = thermaldash.hit(int(parts[1]), len(state["buttons"] or ()), int(parts[2]), len(row2))
+                if got is not None:
+                    row, i = got
+                    name = (state["buttons"] if row == 0 else row2)[i][0]
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):   # a click leaves no line in the journal
+                            actions[name]()
+                    except Exception as ex:              # a failed action must not take the page down
+                        print(f"heatlayer dash: button {name}: {ex!r}", file=sys.stderr, flush=True)
+                    # the nudge row: one press, one step (a quick second press is a second step, not a bounce)
+                    quiet_until = time.monotonic() + (0.15 if row == 1 else 0.4)
+                    draw()
+            elif parts[:1] == ["shown"]:
+                draw()
+        if cur["ov"] is ov:                              # ended by itself, not by a restart below
+            stop.set()
+
+    def end(ov):
+        if ov.poll() is None:
+            ov.terminate()
+            try:
+                ov.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ov.kill()
+                ov.wait()
+
+    def start():
+        n = len(state["buttons"])
+        width = f"{0.3 * n:.2f}"                          # 0.3 m a button, as the first four had at 1.2 m
+        ov = subprocess.Popen([OVERLAY, "dash", "--image", img, "--thumb", thumb, "--width", width],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        cur.update(ov=ov, n=n)
+        threading.Thread(target=clicks, args=(ov,), daemon=True).start()
+    start()
+    try:
+        while not stop.is_set():
+            draw()
+            if len(state["buttons"]) != cur["n"]:         # developer on|off, a fit saved, Capture shown: new width
+                old, cur["ov"] = cur["ov"], None
+                end(old)
+                start()
+            stop.wait(0.5)
+    finally:
+        if cur["ov"] is not None:
+            end(cur["ov"])
+        for p in (img, thumb):                            # the page's pictures go with it
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    rc = cur["ov"].returncode if cur["ov"] is not None else 0
+    return 0 if rc in (0, -15, None) else 1
+
+
+# ------------------------------------------------------------------ the camera on its own
+def cmd_probe(a):
+    with camera() as c:
+        print(json.dumps(dict(probe=c.probe, alt=c.alt, packet=c.pkt, endpoint=hex(c.ep),
+                              frames=[f[2:] for f in c.frames_offered])))
+    return 0
+
+
+def cmd_grab(a):
+    """--raw writes from a thread, so a slow pipe (ssh over Wi-Fi) never stalls the USB loop; frames the pipe cannot
+    take are dropped whole and counted, never torn."""
+    import queue
+    out, q, unsent = sys.stdout.buffer, queue.Queue(maxsize=8), [0]
+
+    def writer():
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            p2.write_frame(out, item[1], item[0])
+        out.flush()
+    if a.raw:
+        p2.write_header(out)
+        th = threading.Thread(target=writer, daemon=True)
+        th.start()
+    with camera() as c:
+        for t, data in c.frames(n=a.n):
+            if a.raw:
+                try:
+                    q.put_nowait((t, data))
+                except queue.Full:
+                    unsent[0] += 1
+            else:
+                print(json.dumps(dict(t=round(t, 3), **p2.Frame(data, t).stats())), flush=True)
+    if a.raw:
+        q.put(None)
+        th.join()
+    if unsent[0]:
+        print(json.dumps(dict(unsent=unsent[0])), file=sys.stderr)
+    return 0
+
+
+def mono_of(t):
+    """A frame's wall-clock time (uvclite stamps time.time()) on the monotonic clock, which the colour cameras'
+    copy time uses. A recording's own times are not wall-clock: those frames get the time they were read."""
+    lag = time.time() - t
+    return time.monotonic() - lag if 0 <= lag < 5 else time.monotonic()
+
+
+def read_note(d):
+    """A status line for the strip under the picture: $XDG_RUNTIME_DIR/heatlayer/note, shown while it is
+    under 8 s old (a calibration rewrites it as it goes; `heatlayer note "<text>"` sets it by hand)."""
+    p = os.path.join(d, "note")
+    try:
+        if time.time() - os.path.getmtime(p) < 8.0:
+            return open(p).read(64).strip() or None
+    except OSError:
+        pass
+    return None
+
+
+def cmd_note(a):
+    d = run_dir()
+    if a.text:
+        put(os.path.join(d, "note"), " ".join(a.text).encode()[:64])
+    else:
+        try:
+            os.remove(os.path.join(d, "note"))
+        except OSError:
+            pass
+    return 0
+
+
+def tap_wanted(d):
+    """A reader (`tap`) touches tap.want at least once a second; the view feeds tap.p2 only while it is fresh."""
+    try:
+        return time.time() - os.path.getmtime(os.path.join(d, "tap.want")) < 3.0
+    except OSError:
+        return False
+
+
+def cmd_tap(a):
+    """Raw frames on stdout (.p2rec, each frame's time on the headset's MONOTONIC clock, so a reader can pair it
+    with the colour cameras' copy time) at up to --fps, without a second reader on the camera: from the running
+    view's tap.p2 when a view is on, else from the camera itself. For lining the picture up with the room
+    (by an alignment tool on another computer); -n 0 = until stdout closes."""
+    d, out, sent, gap = run_dir(), sys.stdout.buffer, 0, 1.0 / max(0.2, a.fps)
+    p2.write_header(out)
+    want = os.path.join(d, "tap.want")
+    try:
+        if show_pid():
+            last, t_want = None, 0.0
+            while not a.n or sent < a.n:
+                if time.monotonic() - t_want > 0.5:
+                    put(want, b"1")
+                    t_want = time.monotonic()
+                if not show_pid():
+                    print("heatlayer tap: the view stopped", file=sys.stderr)
+                    return 1
+                try:
+                    blob = open(os.path.join(d, "tap.p2"), "rb").read()
+                except OSError:
+                    blob = b""
+                if len(blob) == 8 + p2.FRAME and blob[:8] != last:
+                    last = blob[:8]
+                    p2.write_frame(out, blob[8:], struct.unpack("<d", blob[:8])[0])
+                    out.flush()
+                    sent += 1
+                    time.sleep(gap)
+                else:
+                    time.sleep(0.01)
+        else:
+            nxt = 0.0
+            with camera() as c:
+                for t, data in c.frames():
+                    if time.monotonic() < nxt:
+                        continue
+                    nxt = time.monotonic() + gap
+                    p2.write_frame(out, data, mono_of(t))
+                    out.flush()
+                    sent += 1
+                    if a.n and sent >= a.n:
+                        break
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            os.remove(want)
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_record(a):
+    if show_pid():
+        print("heatlayer record: the view is using the camera; `heatlayer stop` first", file=sys.stderr)
+        return 1
+    n = 0
+    with open(a.out, "wb") as fh, camera() as c:
+        p2.write_header(fh)
+        for t, data in c.frames(n=max(1, int(a.secs * 25))):
+            p2.write_frame(fh, data, t)
+            n += 1
+    print(f"heatlayer record: {n} frames -> {a.out}")
+    return 0
+
+
+def cmd_render(a):
+    with open(a.file, "rb") as fh:
+        for i, (t, data) in enumerate(p2.read_rec(fh)):
+            if i == a.at:
+                w, h, rgba = p2.texture(p2.Frame(data, t), pal=a.pal, flip=a.flip)
+                with open(a.png, "wb") as out:
+                    out.write(p2.png(w, h, rgba))
+                print(a.png, w, h)
+                return 0
+    print("heatlayer render: no frame", a.at, file=sys.stderr)
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="heatlayer", description=__doc__.split("\n\n")[0])
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("show")
+    s.add_argument("--pal", choices=sorted(p2.PALETTES))
+    s.add_argument("--flip", choices=["", "h", "v", "hv"])
+    s.add_argument("--fps", type=float)
+    s.add_argument("--alpha", type=float)
+    s.add_argument("--from", dest="from_file", help="play a .p2rec recording instead of the camera")
+    s.add_argument("--no-overlay", action="store_true", help=argparse.SUPPRESS)
+    r = sp.add_parser("_show")
+    r.add_argument("--from", dest="from_file")
+    r.add_argument("--no-overlay", action="store_true")
+    for name in ("stop", "toggle", "status", "dash", "probe"):
+        sp.add_parser(name)
+    for name in ("marks", "readout", "stereo", "tint", "swap-eyes", "developer", "lab", "hands", "warm-gate"):   # lab: developer's old name
+        sp.add_parser(name).add_argument("state", choices=["on", "off", "toggle"])
+    sp.add_parser("anchor").add_argument("mode", choices=["world", "head", "toggle"])
+    sp.add_parser("model").add_argument("mode", choices=["panel", "camera", "toggle"])
+    sp.add_parser("lag").add_argument("ms", nargs="?")
+    sp.add_parser("depth").add_argument("mode")
+    sp.add_parser("fit").add_argument("words", nargs="*")
+    sp.add_parser("nudge").add_argument("words", nargs="*")
+    sp.add_parser("capture")
+    sp.add_parser("hint").add_argument("text", nargs="*")
+    al = sp.add_parser("align")
+    for k in VIEW:
+        al.add_argument(f"--{k}", type=float)
+    al.add_argument("--reset", action="store_true")
+    sp.add_parser("note").add_argument("text", nargs="*")
+    tp = sp.add_parser("tap")
+    tp.add_argument("--fps", type=float, default=4.0)
+    tp.add_argument("-n", type=int, default=0)
+    g = sp.add_parser("grab")
+    g.add_argument("-n", type=int, default=25)
+    g.add_argument("--raw", action="store_true")
+    rc = sp.add_parser("record")
+    rc.add_argument("--secs", type=float, default=10)
+    rc.add_argument("--out", required=True)
+    rn = sp.add_parser("render")
+    rn.add_argument("file")
+    rn.add_argument("--png", required=True)
+    rn.add_argument("--at", type=int, default=0)
+    rn.add_argument("--pal", default="iron", choices=sorted(p2.PALETTES))
+    rn.add_argument("--flip", default="", choices=["", "h", "v", "hv"])
+    a = ap.parse_args()
+    migrate()
+    if a.cmd in ("record", "grab", "tap"):
+        no_record_refuse("heatlayer", f"thermal frames ({a.cmd})")
+    return {"swap-eyes": cmd_switch, "warm-gate": cmd_switch, **dict(hands=cmd_switch, show=cmd_show, _show=cmd_show_run, stop=cmd_stop, toggle=cmd_toggle, status=cmd_status,
+                marks=cmd_switch, readout=cmd_switch, stereo=cmd_switch, tint=cmd_switch, developer=cmd_switch, lab=cmd_switch, anchor=cmd_anchor, model=cmd_model,
+                lag=cmd_lag, depth=cmd_depth, fit=cmd_fit, nudge=cmd_nudge, capture=cmd_capture, hint=cmd_hint, align=cmd_align, dash=cmd_dash,
+                probe=cmd_probe, grab=cmd_grab, tap=cmd_tap, note=cmd_note, record=cmd_record, render=cmd_render)}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

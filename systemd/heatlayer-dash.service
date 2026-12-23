@@ -1,0 +1,13 @@
+[Unit]
+Description=heatlayer: the Thermal page in the SteamVR dashboard
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/share/heatlayer/bin/heatlayer dash
+Restart=on-failure
+RestartSec=10
+# the thermal view started from the page runs in its own scope (heatlayer show), so it outlives a restart here
+Nice=5
+
+[Install]
+WantedBy=default.target
