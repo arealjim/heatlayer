@@ -29,7 +29,7 @@ described below.*
     startup session).
 - An **InfiRay P2 Pro**, the USB-C version (it shows up as `0bda:5830`, "USB Camera").
 - The **printed mount**, which holds the camera at the front centre of the visor (a remix of
-  [Bonn Mounts](https://www.printables.com/model/1902859); its own page will be linked here)
+  [Bonn Mounts](https://www.printables.com/model/1902859); [print files on Printables](https://www.printables.com/model/1972508))
 - A **slim, straight USB-C extension** from the camera to the headset's USB-C port (the plug end must be no bigger
   than about 12 × 7 mm to fit the mount's slot). The one known to fit is the 1 ft CLEEFUN male-to-female extension.
 
