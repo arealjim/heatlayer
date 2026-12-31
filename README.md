@@ -3,9 +3,11 @@
 Thermal vision on the Steam Frame: an InfiRay P2 Pro thermal camera on the front of the headset, its heat picture
 laid over passthrough and lined up with the room.
 
+![A cat in an open suitcase, a stove and a Christmas tree, seen as heat over the headset's passthrough](docs/media/heatlayer-reel.gif)
+
 ![Two people waving, seen as heat over the headset's passthrough, with the subtitle "Wave to the folks on the GitHub!"](docs/media/heatlayer-wave.gif)
 
-*The clip and the stove picture were recorded in the headset with an early version, before the room alignment
+*The waving clip and the stove picture were recorded in the headset with an early version, before the room alignment
 described below.*
 
 ![A stove still hot after use, glowing in the heat picture](docs/media/heatlayer-stove.jpg)
