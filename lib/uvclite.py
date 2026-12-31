@@ -19,6 +19,7 @@ Native path: OPT-IN with HEATLAYER_NATIVE_USB=1 and a native build (thermalnativ
 `cam.native` says which ran.
 """
 import ctypes as C
+import fcntl
 import os
 import struct
 import time
@@ -102,6 +103,61 @@ class UsbError(RuntimeError):
     pass
 
 
+GATE_DIR = os.environ.get("USB_GATE_DIR") or "/run/usb-gate"      # env: tests
+
+
+class PortGate:
+    """Optional: a camera whose hub port is OFF while nobody reads it. A root udev helper (where one is installed)
+    writes GATE_DIR/<vid>:<pid>, one line: the sysfs folder of the camera's hub port, whose `disable` file this user
+    may write. A reader holds a shared lock on that file while it uses the camera, so the helper leaves the port on;
+    the last reader out switches it off. No such file = nothing here does anything."""
+
+    def __init__(self, vid, pid):
+        self.path, self.fd, self.port = os.path.join(GATE_DIR, f"{vid:04x}:{pid:04x}"), None, None
+
+    def _set(self, v):
+        with open(os.path.join(self.port, "disable"), "w") as f:
+            f.write(v)
+
+    def _ready(self):
+        """The camera is enumerated and its /dev/bus/usb node is ours to open (udev has set the rights)."""
+        try:
+            bus, dev = (int(open(os.path.join(self.port, "device", k)).read()) for k in ("busnum", "devnum"))
+        except (OSError, ValueError):
+            return False
+        return os.access(f"/dev/bus/usb/{bus:03d}/{dev:03d}", os.R_OK | os.W_OK)
+
+    def on(self, wait=6.0):
+        try:
+            self.fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return
+        fcntl.flock(self.fd, fcntl.LOCK_SH)
+        try:
+            self.port = os.pread(self.fd, 4096, 0).decode().strip()
+            if open(os.path.join(self.port, "disable")).read().strip() != "0":
+                self._set("0")
+        except OSError:                                # the hub is gone, or no rights: open() says what is missing
+            return
+        t0 = time.monotonic()
+        while not self._ready() and time.monotonic() - t0 < wait:
+            time.sleep(0.05)
+
+    def off(self):
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)      # refused = another reader still has the camera
+            self.port = os.pread(fd, 4096, 0).decode().strip()  # a re-plug may have moved it
+            self._set("1")
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
 class UvcCam:
     def __init__(self, vid, pid, fmt=1, frame=1, interval=None, vs_iface=1, ntransfers=8, npackets=32):
         self.vid, self.pid, self.fmt, self.frame, self.interval = vid, pid, fmt, frame, interval
@@ -112,6 +168,7 @@ class UvcCam:
         self._cb = CB(self._on_xfer)
         self._acc, self._fid, self._bad, self._out, self._stop, self._gone = bytearray(), None, False, [], False, False
         self._nat, self.native = None, False
+        self.gate = PortGate(vid, pid)
 
     # ---- setup / teardown
     def _ck(self, r, what):
@@ -128,6 +185,14 @@ class UvcCam:
         return self._ck(self.lib.libusb_control_transfer(self.h, rt, req, val, idx, buf, len(data_or_len), timeout), "control")
 
     def open(self):
+        self.gate.on()
+        try:
+            return self._open()
+        except BaseException:
+            self.close()                               # `with` never reaches __exit__ when open fails
+            raise
+
+    def _open(self):
         self._ck(self.lib.libusb_init(C.byref(self.ctx)), "init")
         self.h = self.lib.libusb_open_device_with_vid_pid(self.ctx, self.vid, self.pid)
         if not self.h:
@@ -300,6 +365,7 @@ class UvcCam:
         if self.ctx:
             self.lib.libusb_exit(self.ctx)
             self.ctx = C.c_void_p()
+        self.gate.off()
 
     def __enter__(self):
         return self.open()
